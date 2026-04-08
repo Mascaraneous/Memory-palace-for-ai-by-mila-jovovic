@@ -162,6 +162,66 @@ class TestReadTools:
         assert "error" in result
 
 
+# ── Taxonomy Pagination ─────────────────────────────────────────────────
+
+
+class TestTaxonomyPagination:
+    """Verify _iter_metadatas pagination under a tiny batch size."""
+
+    def test_list_wings_paginated(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        import mempalace.mcp_server as srv
+
+        monkeypatch.setattr(srv, "_TAXONOMY_BATCH", 2)
+        result = srv.tool_list_wings()
+        assert result["wings"]["project"] == 3
+        assert result["wings"]["notes"] == 1
+
+    def test_list_rooms_filtered_paginated(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        import mempalace.mcp_server as srv
+
+        monkeypatch.setattr(srv, "_TAXONOMY_BATCH", 2)
+        result = srv.tool_list_rooms(wing="project")
+        assert "backend" in result["rooms"]
+        assert "planning" not in result["rooms"]
+
+    def test_get_taxonomy_paginated(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        import mempalace.mcp_server as srv
+
+        monkeypatch.setattr(srv, "_TAXONOMY_BATCH", 2)
+        result = srv.tool_get_taxonomy()
+        assert result["taxonomy"]["project"]["backend"] == 2
+        assert result["taxonomy"]["notes"]["planning"] == 1
+
+    def test_status_partial_flag_false_on_success(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        import mempalace.mcp_server as srv
+
+        monkeypatch.setattr(srv, "_TAXONOMY_BATCH", 2)
+        result = srv.tool_status()
+        assert result["partial"] is False
+
+    def test_status_partial_flag_true_on_mid_failure(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        import mempalace.mcp_server as srv
+
+        call_count = {"n": 0}
+        original_iter = srv._iter_metadatas
+
+        def patched_iter(col, where=None):
+            for item in original_iter(col, where=where):
+                call_count["n"] += 1
+                if call_count["n"] >= 2:
+                    return  # simulate mid-pagination failure
+                yield item
+
+        monkeypatch.setattr(srv, "_iter_metadatas", patched_iter)
+        result = srv.tool_status()
+        assert result["partial"] is True
+
+
 # ── Search Tool ─────────────────────────────────────────────────────────
 
 
@@ -342,3 +402,75 @@ class TestDiaryTools:
 
         r = tool_diary_read(agent_name="Nobody")
         assert r["entries"] == []
+
+
+# ── Pagination tests (issue #171) ───────────────────────────────────────
+
+
+class TestTaxonomyPagination:
+    """
+    Verify that tool_list_wings / tool_list_rooms / tool_get_taxonomy
+    iterate through *all* pages instead of capping at the old limit=10000
+    single-shot fetch.
+
+    We force _TAXONOMY_BATCH=2 so the seeded 4-item collection exercises
+    the pagination loop with real ChromaDB calls (2 pages of 2 items each).
+    """
+
+    def test_list_wings_counts_all_pages(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """Correct wing counts when items span multiple fetch batches."""
+        import mempalace.mcp_server as mcp_module
+
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        monkeypatch.setattr(mcp_module, "_TAXONOMY_BATCH", 2)
+
+        from mempalace.mcp_server import tool_list_wings
+
+        result = tool_list_wings()
+        # seeded_collection: 3x project, 1x notes (4 items over 2 pages)
+        assert result["wings"]["project"] == 3
+        assert result["wings"]["notes"] == 1
+
+    def test_get_taxonomy_counts_all_pages(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """Correct taxonomy tree when items span multiple fetch batches."""
+        import mempalace.mcp_server as mcp_module
+
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        monkeypatch.setattr(mcp_module, "_TAXONOMY_BATCH", 2)
+
+        from mempalace.mcp_server import tool_get_taxonomy
+
+        result = tool_get_taxonomy()
+        assert result["taxonomy"]["project"]["backend"] == 2
+        assert result["taxonomy"]["project"]["frontend"] == 1
+        assert result["taxonomy"]["notes"]["planning"] == 1
+
+    def test_list_wings_graceful_on_none_metadatas(
+        self, monkeypatch, config, palace_path, kg
+    ):
+        """
+        list_wings returns empty wings dict (not TypeError) when ChromaDB
+        returns None for the metadatas key -- observed with some ChromaDB
+        builds on palaces that have not yet been indexed.
+        """
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        import mempalace.mcp_server as mcp_module
+
+        class _FakeCol:
+            """Minimal collection stub whose .get() returns None metadatas."""
+
+            def get(self, **_kwargs):
+                return {"ids": [], "metadatas": None}
+
+        monkeypatch.setattr(mcp_module, "_get_collection", lambda create=False: _FakeCol())
+
+        from mempalace.mcp_server import tool_list_wings
+
+        result = tool_list_wings()
+        assert result == {"wings": {}}, (
+            "Expected empty wings dict, not a crash, when ChromaDB returns None metadatas"
+        )
