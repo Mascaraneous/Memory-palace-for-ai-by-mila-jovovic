@@ -15,8 +15,7 @@ from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
 
-import chromadb
-
+from . import palace_db
 from .normalize import normalize
 
 
@@ -212,12 +211,7 @@ def detect_convo_room(content: str) -> str:
 
 
 def get_collection(palace_path: str):
-    os.makedirs(palace_path, exist_ok=True)
-    client = chromadb.PersistentClient(path=palace_path)
-    try:
-        return client.get_collection("mempalace_drawers")
-    except Exception:
-        return client.create_collection("mempalace_drawers")
+    return palace_db.get_collection(palace_path=palace_path)
 
 
 def file_already_mined(collection, source_file: str) -> bool:
