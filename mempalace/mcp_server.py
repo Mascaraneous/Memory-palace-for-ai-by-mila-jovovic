@@ -20,12 +20,20 @@ Tools (write):
 import sys
 import json
 import logging
-import hashlib
 from datetime import datetime
 
 from .config import MempalaceConfig
 from .version import __version__
 from .searcher import search_memories
+from .security import (
+    content_hash,
+    decrypt,
+    encrypt,
+    load_or_create_key,
+    load_or_create_token,
+    validate_bind_address,
+    verify_token,
+)
 from .palace_graph import traverse, find_tunnels, graph_stats
 import chromadb
 
@@ -37,6 +45,33 @@ logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
 logger = logging.getLogger("mempalace_mcp")
 
 _config = MempalaceConfig()
+
+# Auth state — loaded at startup if auth is enabled
+_auth_token = None
+
+# Encryption state — loaded at startup if encryption is enabled
+_fernet = None
+
+
+def _decrypt_doc(doc, meta):
+    """Return decrypted content if encrypted_content exists in metadata.
+
+    When encryption is enabled, the documents field contains only a placeholder
+    (content hash), and the real content lives in encrypted_content metadata.
+    """
+    encrypted = meta.get("encrypted_content")
+    if not encrypted:
+        return doc  # Unencrypted drawer — return as-is
+
+    if not _fernet:
+        logger.error("Encrypted content found but no encryption key loaded")
+        return "[encrypted — key not available]"
+
+    try:
+        return decrypt(_fernet, encrypted)
+    except Exception:
+        logger.error("Failed to decrypt content — wrong key or corrupted data")
+        return "[encrypted — decryption failed]"
 
 
 def _get_collection(create=False):
@@ -177,6 +212,7 @@ def tool_search(query: str, limit: int = 5, wing: str = None, room: str = None):
         wing=wing,
         room=room,
         n_results=limit,
+        fernet=_fernet,
     )
 
 
@@ -197,7 +233,7 @@ def tool_check_duplicate(content: str, threshold: float = 0.9):
                 similarity = round(1 - dist, 3)
                 if similarity >= threshold:
                     meta = results["metadatas"][0][i]
-                    doc = results["documents"][0][i]
+                    doc = _decrypt_doc(results["documents"][0][i], meta)
                     duplicates.append(
                         {
                             "id": drawer_id,
@@ -264,22 +300,30 @@ def tool_add_drawer(
             "matches": dup["matches"],
         }
 
-    drawer_id = f"drawer_{wing}_{room}_{hashlib.md5((content[:100] + datetime.now().isoformat()).encode()).hexdigest()[:16]}"
+    drawer_id = f"drawer_{wing}_{room}_{content_hash(content[:100] + datetime.now().isoformat())}"
+
+    metadata = {
+        "wing": wing,
+        "room": room,
+        "source_file": source_file or "",
+        "chunk_index": 0,
+        "added_by": added_by,
+        "filed_at": datetime.now().isoformat(),
+    }
+
+    # When encryption is enabled, store only a placeholder in the documents
+    # field (used by ChromaDB for embeddings) and the real content encrypted
+    # in metadata. This ensures plaintext is not persisted on disk.
+    doc_content = content
+    if _fernet:
+        metadata["encrypted_content"] = encrypt(_fernet, content)
+        doc_content = f"[encrypted:{content_hash(content, length=32)}]"
 
     try:
         col.add(
             ids=[drawer_id],
-            documents=[content],
-            metadatas=[
-                {
-                    "wing": wing,
-                    "room": room,
-                    "source_file": source_file or "",
-                    "chunk_index": 0,
-                    "added_by": added_by,
-                    "filed_at": datetime.now().isoformat(),
-                }
-            ],
+            documents=[doc_content],
+            metadatas=[metadata],
         )
         logger.info(f"Filed drawer: {drawer_id} → {wing}/{room}")
         return {"success": True, "drawer_id": drawer_id, "wing": wing, "room": room}
@@ -361,24 +405,29 @@ def tool_diary_write(agent_name: str, entry: str, topic: str = "general"):
         return _no_palace()
 
     now = datetime.now()
-    entry_id = f"diary_{wing}_{now.strftime('%Y%m%d_%H%M%S')}_{hashlib.md5(entry[:50].encode()).hexdigest()[:8]}"
+    entry_id = f"diary_{wing}_{now.strftime('%Y%m%d_%H%M%S')}_{content_hash(entry[:50], length=8)}"
+
+    metadata = {
+        "wing": wing,
+        "room": room,
+        "hall": "hall_diary",
+        "topic": topic,
+        "type": "diary_entry",
+        "agent": agent_name,
+        "filed_at": now.isoformat(),
+        "date": now.strftime("%Y-%m-%d"),
+    }
+
+    doc_content = entry
+    if _fernet:
+        metadata["encrypted_content"] = encrypt(_fernet, entry)
+        doc_content = f"[encrypted:{content_hash(entry, length=32)}]"
 
     try:
         col.add(
             ids=[entry_id],
-            documents=[entry],
-            metadatas=[
-                {
-                    "wing": wing,
-                    "room": room,
-                    "hall": "hall_diary",
-                    "topic": topic,
-                    "type": "diary_entry",
-                    "agent": agent_name,
-                    "filed_at": now.isoformat(),
-                    "date": now.strftime("%Y-%m-%d"),
-                }
-            ],
+            documents=[doc_content],
+            metadatas=[metadata],
         )
         logger.info(f"Diary entry: {entry_id} → {wing}/diary/{topic}")
         return {
@@ -420,7 +469,7 @@ def tool_diary_read(agent_name: str, last_n: int = 10):
                     "date": meta.get("date", ""),
                     "timestamp": meta.get("filed_at", ""),
                     "topic": meta.get("topic", ""),
-                    "content": doc,
+                    "content": _decrypt_doc(doc, meta),
                 }
             )
 
@@ -689,24 +738,44 @@ TOOLS = {
 }
 
 
+def _check_auth(params, req_id):
+    """Check auth token if authentication is enabled. Returns error response or None."""
+    if _auth_token is None:
+        return None  # Auth not enabled
+    token = params.get("_meta", {}).get("auth_token", "")
+    if not verify_token(token, _auth_token):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32001, "message": "Unauthorized — invalid or missing auth token"},
+        }
+    return None
+
+
 def handle_request(request):
     method = request.get("method", "")
     params = request.get("params", {})
     req_id = request.get("id")
 
     if method == "initialize":
+        server_info = {"name": "mempalace", "version": __version__}
+        if _auth_token is not None:
+            server_info["authRequired"] = True
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mempalace", "version": __version__},
+                "serverInfo": server_info,
             },
         }
     elif method == "notifications/initialized":
         return None
     elif method == "tools/list":
+        auth_err = _check_auth(params, req_id)
+        if auth_err:
+            return auth_err
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -718,6 +787,9 @@ def handle_request(request):
             },
         }
     elif method == "tools/call":
+        auth_err = _check_auth(params, req_id)
+        if auth_err:
+            return auth_err
         tool_name = params.get("name")
         tool_args = params.get("arguments", {})
         if tool_name not in TOOLS:
@@ -726,10 +798,53 @@ def handle_request(request):
                 "id": req_id,
                 "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
             }
+
+        tool_def = TOOLS[tool_name]
+        schema = tool_def["input_schema"]
+        schema_props = schema.get("properties", {})
+        required_fields = schema.get("required", [])
+
+        # Validate required fields are present
+        missing = [f for f in required_fields if f not in tool_args]
+        if missing:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": f"Missing required fields: {', '.join(missing)}",
+                },
+            }
+
+        # Reject unknown fields
+        unknown = [k for k in tool_args if k not in schema_props and k != "_meta"]
+        if unknown:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": f"Unknown fields: {', '.join(unknown)}",
+                },
+            }
+
+        # Enforce content size limits on write operations
+        max_size = _config.max_content_size
+        for field in ("content", "entry"):
+            value = tool_args.get(field)
+            if isinstance(value, str) and len(value) > max_size:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32000,
+                        "message": f"Content exceeds max size ({max_size} bytes)",
+                    },
+                }
+
         # Coerce argument types based on input_schema.
         # MCP JSON transport may deliver integers as floats or strings;
         # ChromaDB and Python slicing require native int.
-        schema_props = TOOLS[tool_name]["input_schema"].get("properties", {})
         for key, value in list(tool_args.items()):
             prop_schema = schema_props.get(key, {})
             declared_type = prop_schema.get("type")
@@ -737,8 +852,12 @@ def handle_request(request):
                 tool_args[key] = int(value)
             elif declared_type == "number" and not isinstance(value, (int, float)):
                 tool_args[key] = float(value)
+
+        # Strip _meta before dispatching (used for auth, not tool args)
+        tool_args.pop("_meta", None)
+
         try:
-            result = TOOLS[tool_name]["handler"](**tool_args)
+            result = tool_def["handler"](**tool_args)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -759,8 +878,38 @@ def handle_request(request):
     }
 
 
+def start_http_server(host="127.0.0.1", port=8766):
+    """Start an HTTP transport for the MCP server.
+
+    Only localhost addresses are allowed. This is a defensive guard —
+    the MCP server must never be exposed to the network.
+
+    Raises ValueError if host is not localhost.
+    """
+    validate_bind_address(host)
+    raise NotImplementedError(
+        "HTTP transport is not yet implemented. Use stdio transport (default)."
+    )
+
+
 def main():
+    global _auth_token, _fernet
     logger.info("MemPalace MCP Server starting...")
+    if _config.auth_enabled:
+        _auth_token = load_or_create_token(_config._config_dir)
+        logger.info("Authentication enabled.")
+    if _config.encryption_enabled:
+        _fernet = load_or_create_key(_config._config_dir)
+        logger.info("Encryption at rest enabled.")
+
+    transport = _config._file_config.get("security", {}).get("transport", "stdio")
+    if transport == "http":
+        host = _config._file_config.get("security", {}).get("http_host", "127.0.0.1")
+        port = _config._file_config.get("security", {}).get("http_port", 8766)
+        start_http_server(host, port)
+        return
+
+    # Default: stdio transport
     while True:
         try:
             line = sys.stdin.readline()

@@ -35,20 +35,22 @@ Usage:
     kg.invalidate("Max", "has_issue", "sports_injury", ended="2026-02-15")
 """
 
-import hashlib
 import json
 import os
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
+from .security import content_hash, decrypt as sec_decrypt, encrypt as sec_encrypt, secure_file
+
 
 DEFAULT_KG_PATH = os.path.expanduser("~/.mempalace/knowledge_graph.sqlite3")
 
 
 class KnowledgeGraph:
-    def __init__(self, db_path: str = None):
+    def __init__(self, db_path: str = None, fernet=None):
         self.db_path = db_path or DEFAULT_KG_PATH
+        self._fernet = fernet
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -85,6 +87,7 @@ class KnowledgeGraph:
         """)
         conn.commit()
         conn.close()
+        secure_file(self.db_path)
 
     def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -96,10 +99,36 @@ class KnowledgeGraph:
 
     # ── Write operations ──────────────────────────────────────────────────
 
+    def _encrypt_props(self, props_json: str) -> str:
+        """Encrypt properties JSON if encryption is enabled."""
+        if self._fernet:
+            return sec_encrypt(self._fernet, props_json)
+        return props_json
+
+    def _decrypt_props(self, props_str: str) -> str:
+        """Decrypt properties string if it looks like Fernet ciphertext.
+
+        Fernet tokens always start with 'gAAAAA'. If the string starts with '{'
+        it's unencrypted JSON from before encryption was enabled.
+        """
+        if not props_str or props_str.startswith("{"):
+            return props_str  # Already plaintext JSON
+        if self._fernet:
+            try:
+                return sec_decrypt(self._fernet, props_str)
+            except Exception:
+                import logging
+
+                logging.getLogger("mempalace_security").error(
+                    "Failed to decrypt entity properties — wrong key or corrupted data"
+                )
+                return "{}"  # Return empty properties rather than ciphertext
+        return props_str  # No fernet available, return as-is
+
     def add_entity(self, name: str, entity_type: str = "unknown", properties: dict = None):
         """Add or update an entity node."""
         eid = self._entity_id(name)
-        props = json.dumps(properties or {})
+        props = self._encrypt_props(json.dumps(properties or {}))
         conn = self._conn()
         conn.execute(
             "INSERT OR REPLACE INTO entities (id, name, type, properties) VALUES (?, ?, ?, ?)",
@@ -147,7 +176,7 @@ class KnowledgeGraph:
             conn.close()
             return existing[0]  # Already exists and still valid
 
-        triple_id = f"t_{sub_id}_{pred}_{obj_id}_{hashlib.md5(f'{valid_from}{datetime.now().isoformat()}'.encode()).hexdigest()[:8]}"
+        triple_id = f"t_{sub_id}_{pred}_{obj_id}_{content_hash(f'{valid_from}{datetime.now().isoformat()}', length=8)}"
 
         conn.execute(
             """INSERT INTO triples (id, subject, predicate, object, valid_from, valid_to, confidence, source_closet, source_file)

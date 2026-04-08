@@ -8,6 +8,8 @@ via monkeypatch to avoid touching real data.
 
 import json
 
+import pytest
+
 
 def _patch_mcp_server(monkeypatch, config, palace_path, kg):
     """Patch the mcp_server module globals to use test fixtures."""
@@ -336,3 +338,293 @@ class TestDiaryTools:
 
         r = tool_diary_read(agent_name="Nobody")
         assert r["entries"] == []
+
+
+# ── Input Validation ───────────────────────────────────────────────────
+
+
+class TestLocalhostGuard:
+    def test_start_http_server_rejects_public_address(self):
+        from mempalace.mcp_server import start_http_server
+
+        with pytest.raises(ValueError, match="non-localhost"):
+            start_http_server(host="0.0.0.0", port=8766)
+
+    def test_start_http_server_accepts_localhost(self):
+        from mempalace.mcp_server import start_http_server
+
+        # Should pass validation but raise NotImplementedError (HTTP not built yet)
+        with pytest.raises(NotImplementedError):
+            start_http_server(host="127.0.0.1", port=8766)
+
+
+class TestAuth:
+    def test_auth_disabled_no_token_needed(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", None)
+        _get_collection(palace_path, create=True)
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 200,
+                "params": {"name": "mempalace_status", "arguments": {}},
+            }
+        )
+        assert "result" in resp
+
+    def test_auth_enabled_missing_token(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", "secret-token-123")
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 201,
+                "params": {"name": "mempalace_status", "arguments": {}},
+            }
+        )
+        assert resp["error"]["code"] == -32001
+
+    def test_auth_enabled_wrong_token(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", "secret-token-123")
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 202,
+                "params": {
+                    "name": "mempalace_status",
+                    "arguments": {},
+                    "_meta": {"auth_token": "wrong-token"},
+                },
+            }
+        )
+        assert resp["error"]["code"] == -32001
+
+    def test_auth_enabled_valid_token(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", "secret-token-123")
+        _get_collection(palace_path, create=True)
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 203,
+                "params": {
+                    "name": "mempalace_status",
+                    "arguments": {},
+                    "_meta": {"auth_token": "secret-token-123"},
+                },
+            }
+        )
+        assert "result" in resp
+
+    def test_initialize_reports_auth_required(self, monkeypatch):
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", "some-token")
+
+        resp = handle_request({"method": "initialize", "id": 204, "params": {}})
+        assert resp["result"]["serverInfo"]["authRequired"] is True
+
+    def test_initialize_no_auth_required_when_disabled(self, monkeypatch):
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", None)
+
+        resp = handle_request({"method": "initialize", "id": 205, "params": {}})
+        assert "authRequired" not in resp["result"]["serverInfo"]
+
+    def test_tools_list_requires_auth(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace import mcp_server
+        from mempalace.mcp_server import handle_request
+
+        monkeypatch.setattr(mcp_server, "_auth_token", "secret-token-123")
+
+        resp = handle_request({"method": "tools/list", "id": 206, "params": {}})
+        assert resp["error"]["code"] == -32001
+
+
+class TestInputValidation:
+    def test_missing_required_field(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 100,
+                "params": {
+                    "name": "mempalace_search",
+                    "arguments": {},  # missing required "query"
+                },
+            }
+        )
+        assert resp["error"]["code"] == -32602
+        assert "query" in resp["error"]["message"]
+
+    def test_extra_unknown_field_rejected(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 101,
+                "params": {
+                    "name": "mempalace_search",
+                    "arguments": {"query": "test", "bogus_field": "nope"},
+                },
+            }
+        )
+        assert resp["error"]["code"] == -32602
+        assert "bogus_field" in resp["error"]["message"]
+
+    def test_content_size_limit_exceeded(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        # Set a very small limit for testing
+        config._file_config["security"] = {"max_content_size": 100}
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 102,
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {
+                        "wing": "test",
+                        "room": "test",
+                        "content": "x" * 200,
+                    },
+                },
+            }
+        )
+        assert resp["error"]["code"] == -32000
+        assert "max size" in resp["error"]["message"]
+
+    def test_content_within_size_limit(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        _get_collection(palace_path, create=True)
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 103,
+                "params": {
+                    "name": "mempalace_add_drawer",
+                    "arguments": {
+                        "wing": "test",
+                        "room": "test",
+                        "content": "Small content that fits.",
+                    },
+                },
+            }
+        )
+        assert "result" in resp
+
+
+# ── Encryption ─────────────────────────────────────────────────────────
+
+
+class TestEncryption:
+    def _enable_encryption(self, monkeypatch):
+        from cryptography.fernet import Fernet
+        from mempalace import mcp_server
+
+        f = Fernet(Fernet.generate_key())
+        monkeypatch.setattr(mcp_server, "_fernet", f)
+        return f
+
+    def test_add_drawer_stores_encrypted_content(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        f = self._enable_encryption(monkeypatch)
+        col = _get_collection(palace_path, create=True)
+        from mempalace.mcp_server import tool_add_drawer
+
+        result = tool_add_drawer(
+            wing="enc_test",
+            room="secrets",
+            content="Top secret family information.",
+        )
+        assert result["success"] is True
+
+        # Verify encrypted_content is in metadata and plaintext is NOT in documents
+        stored = col.get(ids=[result["drawer_id"]], include=["metadatas", "documents"])
+        meta = stored["metadatas"][0]
+        doc = stored["documents"][0]
+        assert "encrypted_content" in meta
+        assert meta["encrypted_content"] != "Top secret family information."
+        # Documents field should contain a placeholder, not plaintext
+        assert "Top secret family information." not in doc
+        assert doc.startswith("[encrypted:")
+
+        # Verify it decrypts correctly
+        from mempalace.security import decrypt
+
+        assert decrypt(f, meta["encrypted_content"]) == "Top secret family information."
+
+    def test_search_returns_decrypted_content(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        self._enable_encryption(monkeypatch)
+        _get_collection(palace_path, create=True)
+        from mempalace.mcp_server import tool_add_drawer, tool_search
+
+        tool_add_drawer(
+            wing="enc_test",
+            room="secrets",
+            content="The encryption key is stored in the OS keychain for safety.",
+        )
+
+        result = tool_search(query="encryption key keychain")
+        assert len(result["results"]) > 0
+        top = result["results"][0]
+        assert "encryption key" in top["text"].lower() or "keychain" in top["text"].lower()
+
+    def test_diary_write_read_encrypted_roundtrip(self, monkeypatch, config, palace_path, kg):
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        self._enable_encryption(monkeypatch)
+        _get_collection(palace_path, create=True)
+        from mempalace.mcp_server import tool_diary_read, tool_diary_write
+
+        w = tool_diary_write(
+            agent_name="SecureAgent",
+            entry="Encrypted diary: today we added Fernet encryption.",
+            topic="security",
+        )
+        assert w["success"] is True
+
+        r = tool_diary_read(agent_name="SecureAgent")
+        assert r["total"] == 1
+        assert "Fernet encryption" in r["entries"][0]["content"]
+
+    def test_unencrypted_drawers_still_readable(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """Drawers added before encryption was enabled should still be readable."""
+        _patch_mcp_server(monkeypatch, config, palace_path, kg)
+        self._enable_encryption(monkeypatch)
+        from mempalace.mcp_server import tool_search
+
+        # seeded_collection has drawers without encrypted_content
+        result = tool_search(query="JWT authentication")
+        assert len(result["results"]) > 0
+        assert "JWT" in result["results"][0]["text"]
