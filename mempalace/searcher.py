@@ -11,6 +11,8 @@ from pathlib import Path
 
 import chromadb
 
+from mempalace.utils import extract_query_lists
+
 logger = logging.getLogger("mempalace_mcp")
 
 
@@ -55,9 +57,7 @@ def search(query: str, palace_path: str, wing: str = None, room: str = None, n_r
         print(f"\n  Search error: {e}")
         raise SearchError(f"Search error: {e}") from e
 
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
-    dists = results["distances"][0]
+    docs, metas, dists = extract_query_lists(results)
 
     if not docs:
         print(f'\n  No results found for: "{query}"')
@@ -129,9 +129,7 @@ def search_memories(
     except Exception as e:
         return {"error": f"Search error: {e}"}
 
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
-    dists = results["distances"][0]
+    docs, metas, dists = extract_query_lists(results)
 
     hits = []
     for doc, meta, dist in zip(docs, metas, dists):

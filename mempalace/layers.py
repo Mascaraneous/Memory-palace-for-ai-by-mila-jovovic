@@ -24,6 +24,7 @@ from collections import defaultdict
 import chromadb
 
 from .config import MempalaceConfig
+from .utils import extract_query_lists
 
 
 # ---------------------------------------------------------------------------
@@ -286,9 +287,7 @@ class Layer3:
         except Exception as e:
             return f"Search error: {e}"
 
-        docs = results["documents"][0]
-        metas = results["metadatas"][0]
-        dists = results["distances"][0]
+        docs, metas, dists = extract_query_lists(results)
 
         if not docs:
             return "No results found."
@@ -343,11 +342,8 @@ class Layer3:
             return []
 
         hits = []
-        for doc, meta, dist in zip(
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0],
-        ):
+        docs, metas, dists = extract_query_lists(results)
+        for doc, meta, dist in zip(docs, metas, dists):
             hits.append(
                 {
                     "text": doc,
