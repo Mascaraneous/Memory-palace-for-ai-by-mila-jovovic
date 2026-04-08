@@ -174,7 +174,7 @@ def cmd_repair(args):
     # Try to read existing drawers
     try:
         client = palace_db.get_client(palace_path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(palace_db.DEFAULT_COLLECTION)
         total = col.count()
         print(f"  Drawers found: {total}")
     except Exception as e:
@@ -209,8 +209,8 @@ def cmd_repair(args):
     shutil.copytree(palace_path, backup_path)
 
     print("  Rebuilding collection...")
-    client.delete_collection("mempalace_drawers")
-    new_col = client.create_collection("mempalace_drawers")
+    client.delete_collection(palace_db.DEFAULT_COLLECTION)
+    new_col = client.create_collection(palace_db.DEFAULT_COLLECTION)
 
     filed = 0
     for i in range(0, len(all_ids), batch_size):
@@ -249,7 +249,7 @@ def cmd_compress(args):
     # Connect to palace
     try:
         client = palace_db.get_client(palace_path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(palace_db.DEFAULT_COLLECTION)
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
