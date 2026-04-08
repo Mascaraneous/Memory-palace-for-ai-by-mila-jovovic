@@ -28,6 +28,7 @@ from .version import __version__
 from .searcher import search_memories
 from .palace_graph import traverse, find_tunnels, graph_stats
 from .knowledge_graph import KnowledgeGraph
+from . import palace_db
 
 _kg = KnowledgeGraph()
 
@@ -40,7 +41,6 @@ _config = MempalaceConfig()
 def _get_collection(create=False):
     """Return the ChromaDB collection, or None on failure."""
     try:
-        from . import palace_db
         if create:
             return palace_db.get_collection(
                 palace_path=_config.palace_path, name=_config.collection_name
