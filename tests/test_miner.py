@@ -44,8 +44,11 @@ def test_project_mining():
         mine(str(project_root), str(palace_path))
 
         client = chromadb.PersistentClient(path=str(palace_path))
-        col = client.get_collection("mempalace_drawers")
-        assert col.count() > 0
+        try:
+            col = client.get_collection("mempalace_drawers")
+            assert col.count() > 0
+        finally:
+            client.close()  # release file handles before cleanup (required on Windows)
     finally:
         shutil.rmtree(tmpdir)
 

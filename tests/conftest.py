@@ -104,7 +104,7 @@ def collection(palace_path):
     col = client.get_or_create_collection("mempalace_drawers")
     yield col
     client.delete_collection("mempalace_drawers")
-    del client
+    client.close()  # release file handles before tmp_dir cleanup (required on Windows)
 
 
 @pytest.fixture
