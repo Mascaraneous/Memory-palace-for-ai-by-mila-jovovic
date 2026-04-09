@@ -12,8 +12,8 @@ import tracemalloc
 
 import pytest
 
-from .data_generator import PalaceDataGenerator
-from .report import record_metric
+from tests.benchmarks.data_generator import PalaceDataGenerator
+from tests.benchmarks.report import record_metric
 
 
 def _get_rss_mb():
