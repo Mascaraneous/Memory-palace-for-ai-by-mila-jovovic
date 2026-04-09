@@ -8,8 +8,6 @@ Usage examples:
     mempalace search "why did we switch to GraphQL"
     mempalace wake-up
     mempalace status
-    mempalace hook run --hook stop --harness claude-code     # 新增
-    mempalace hook run --hook save --harness claude-code     # 新增
 """
 
 import os
