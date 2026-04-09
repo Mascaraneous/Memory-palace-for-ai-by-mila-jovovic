@@ -302,6 +302,13 @@ def mine_convos(
             files_skipped += 1
             continue
 
+        # Hash raw content before normalize transforms it
+        try:
+            from .miner import file_content_hash
+            file_hash = file_content_hash(filepath)
+        except OSError:
+            continue
+
         # Normalize format
         try:
             content = normalize(str(filepath))
@@ -357,22 +364,22 @@ def mine_convos(
             if extract_mode == "general":
                 room_counts[chunk_room] += 1
             drawer_id = f"drawer_{wing}_{chunk_room}_{hashlib.md5((source_file + str(chunk['chunk_index'])).encode(), usedforsecurity=False).hexdigest()[:16]}"
+            meta = {
+                "wing": wing,
+                "room": chunk_room,
+                "source_file": source_file,
+                "chunk_index": chunk["chunk_index"],
+                "added_by": agent,
+                "filed_at": datetime.now().isoformat(),
+                "ingest_mode": "convos",
+                "extract_mode": extract_mode,
+                "content_hash": file_hash,
+            }
             try:
                 collection.add(
                     documents=[chunk["content"]],
                     ids=[drawer_id],
-                    metadatas=[
-                        {
-                            "wing": wing,
-                            "room": chunk_room,
-                            "source_file": source_file,
-                            "chunk_index": chunk["chunk_index"],
-                            "added_by": agent,
-                            "filed_at": datetime.now().isoformat(),
-                            "ingest_mode": "convos",
-                            "extract_mode": extract_mode,
-                        }
-                    ],
+                    metadatas=[meta],
                 )
                 drawers_added += 1
             except Exception as e:

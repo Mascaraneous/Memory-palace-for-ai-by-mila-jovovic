@@ -80,6 +80,12 @@ CHUNK_OVERLAP = 100  # overlap between chunks
 MIN_CHUNK_SIZE = 50  # skip tiny chunks
 
 
+def file_content_hash(filepath: Path) -> str:
+    """Single source of truth for content hashing — used by miners and sync."""
+    content = filepath.read_text(encoding="utf-8", errors="replace").strip()
+    return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
+
+
 # =============================================================================
 # IGNORE MATCHING
 # =============================================================================
@@ -424,28 +430,32 @@ def file_already_mined(collection, source_file: str) -> bool:
 
 
 def add_drawer(
-    collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str
+    collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str,
+    content_hash: str = "",
 ):
     """Add one drawer to the palace."""
     drawer_id = f"drawer_{wing}_{room}_{hashlib.md5((source_file + str(chunk_index)).encode(), usedforsecurity=False).hexdigest()[:16]}"
+    meta = {
+        "wing": wing,
+        "room": room,
+        "source_file": source_file,
+        "chunk_index": chunk_index,
+        "added_by": agent,
+        "filed_at": datetime.now().isoformat(),
+    }
+    meta["content_hash"] = content_hash or hashlib.md5(
+        content.encode(), usedforsecurity=False
+    ).hexdigest()
+    # Store file mtime so we can detect modifications later.
     try:
-        metadata = {
-            "wing": wing,
-            "room": room,
-            "source_file": source_file,
-            "chunk_index": chunk_index,
-            "added_by": agent,
-            "filed_at": datetime.now().isoformat(),
-        }
-        # Store file mtime so we can detect modifications later.
-        try:
-            metadata["source_mtime"] = os.path.getmtime(source_file)
-        except OSError:
-            pass
+        meta["source_mtime"] = os.path.getmtime(source_file)
+    except OSError:
+        pass
+    try:
         collection.upsert(
             documents=[content],
             ids=[drawer_id],
-            metadatas=[metadata],
+            metadatas=[meta],
         )
         return True
     except Exception:
@@ -484,6 +494,7 @@ def process_file(
 
     room = detect_room(filepath, content, rooms, project_path)
     chunks = chunk_text(content, source_file)
+    file_hash = file_content_hash(filepath)
 
     if dry_run:
         print(f"    [DRY RUN] {filepath.name} → room:{room} ({len(chunks)} drawers)")
@@ -499,6 +510,7 @@ def process_file(
             source_file=source_file,
             chunk_index=chunk["chunk_index"],
             agent=agent,
+            content_hash=file_hash,
         )
         if added:
             drawers_added += 1
