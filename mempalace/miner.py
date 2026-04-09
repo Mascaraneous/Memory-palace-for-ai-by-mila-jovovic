@@ -8,14 +8,16 @@ Stores verbatim chunks as drawers. No summaries. Ever.
 """
 
 import os
+import re
 import sys
 import hashlib
 import fnmatch
+import functools
 from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
 
-import chromadb
+from .palace import SKIP_DIRS, get_collection, get_mined_files, file_already_mined
 
 READABLE_EXTENSIONS = {
     ".txt",
@@ -40,44 +42,24 @@ READABLE_EXTENSIONS = {
     ".toml",
 }
 
-SKIP_DIRS = {
-    ".git",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "env",
-    "dist",
-    "build",
-    ".next",
-    "coverage",
-    ".mempalace",
-    ".ruff_cache",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".cache",
-    ".tox",
-    ".nox",
-    ".idea",
-    ".vscode",
-    ".ipynb_checkpoints",
-    ".eggs",
-    "htmlcov",
-    "target",
-}
-
 SKIP_FILENAMES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    ".DS_Store",
+    "Thumbs.db",
+    ".gitkeep",
     "mempalace.yaml",
     "mempalace.yml",
     "mempal.yaml",
     "mempal.yml",
     ".gitignore",
-    "package-lock.json",
 }
 
 CHUNK_SIZE = 800  # chars per drawer
 CHUNK_OVERLAP = 100  # overlap between chunks
 MIN_CHUNK_SIZE = 50  # skip tiny chunks
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB — skip files larger than this
 
 
 # =============================================================================
@@ -163,6 +145,11 @@ class GitignoreMatcher:
 
     def _rule_matches(self, rule: dict, relative: str, is_dir: bool) -> bool:
         pattern = rule["pattern"]
+        compiled = rule.get("_compiled")
+        if compiled is None:
+            compiled = re.compile(fnmatch.translate(pattern))
+            rule["_compiled"] = compiled
+
         parts = relative.split("/")
         pattern_parts = pattern.split("/")
 
@@ -171,15 +158,23 @@ class GitignoreMatcher:
             if not target_parts:
                 return False
             if rule["anchored"] or len(pattern_parts) > 1:
-                return self._match_from_root(target_parts, pattern_parts)
-            return any(fnmatch.fnmatch(part, pattern) for part in target_parts)
+                return self._match_from_root(tuple(target_parts), tuple(pattern_parts))
+            return any(compiled.match(part) for part in target_parts)
 
         if rule["anchored"] or len(pattern_parts) > 1:
-            return self._match_from_root(parts, pattern_parts)
+            return self._match_from_root(tuple(parts), tuple(pattern_parts))
 
-        return any(fnmatch.fnmatch(part, pattern) for part in parts)
+        return any(compiled.match(part) for part in parts)
 
-    def _match_from_root(self, target_parts: list, pattern_parts: list) -> bool:
+    @staticmethod
+    @functools.lru_cache(maxsize=4096)
+    def _match_from_root(target_parts: tuple, pattern_parts: tuple) -> bool:
+        """Match path parts against pattern parts with ** glob support.
+
+        Uses tuples for hashability (lru_cache memoization).
+        """
+
+        @functools.lru_cache(maxsize=None)
         def matches(path_index: int, pattern_index: int) -> bool:
             if pattern_index == len(pattern_parts):
                 return True
@@ -329,8 +324,7 @@ def detect_room(filepath: Path, content: str, rooms: list, project_path: Path) -
     for room in rooms:
         keywords = room.get("keywords", []) + [room["name"]]
         for kw in keywords:
-            count = content_lower.count(kw.lower())
-            scores[room["name"]] += count
+            scores[room["name"]] += content_lower.count(kw.lower())
 
     if scores:
         best = max(scores, key=scores.get)
@@ -393,41 +387,11 @@ def chunk_text(content: str, source_file: str) -> list:
 # =============================================================================
 
 
-def get_collection(palace_path: str):
-    os.makedirs(palace_path, exist_ok=True)
-    client = chromadb.PersistentClient(path=palace_path)
-    try:
-        return client.get_collection("mempalace_drawers")
-    except Exception:
-        return client.create_collection("mempalace_drawers")
-
-
-def file_already_mined(collection, source_file: str) -> bool:
-    """Fast check: has this file been filed before and is unchanged?
-
-    Compares the stored mtime in drawer metadata against the file's current
-    mtime.  Returns False (needs re-mining) when the file has been modified
-    since it was last mined, or when no mtime was stored.
-    """
-    try:
-        results = collection.get(where={"source_file": source_file}, limit=1)
-        if not results.get("ids"):
-            return False
-        stored_meta = results["metadatas"][0] if results.get("metadatas") else {}
-        stored_mtime = stored_meta.get("source_mtime")
-        if stored_mtime is None:
-            return False
-        current_mtime = os.path.getmtime(source_file)
-        return float(stored_mtime) == current_mtime
-    except Exception:
-        return False
-
-
 def add_drawer(
     collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str
 ):
     """Add one drawer to the palace."""
-    drawer_id = f"drawer_{wing}_{room}_{hashlib.md5((source_file + str(chunk_index)).encode(), usedforsecurity=False).hexdigest()[:16]}"
+    drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk_index)).encode()).hexdigest()[:24]}"
     try:
         metadata = {
             "wing": wing,
@@ -465,12 +429,13 @@ def process_file(
     rooms: list,
     agent: str,
     dry_run: bool,
+    mined_cache: dict = None,
 ) -> tuple:
     """Read, chunk, route, and file one file. Returns (drawer_count, room_name)."""
 
     # Skip if already filed
     source_file = str(filepath)
-    if not dry_run and file_already_mined(collection, source_file):
+    if not dry_run and file_already_mined(collection, source_file, mined_cache):
         return 0, None
 
     try:
@@ -489,21 +454,34 @@ def process_file(
         print(f"    [DRY RUN] {filepath.name} → room:{room} ({len(chunks)} drawers)")
         return len(chunks), room
 
-    drawers_added = 0
-    for chunk in chunks:
-        added = add_drawer(
-            collection=collection,
-            wing=wing,
-            room=room,
-            content=chunk["content"],
-            source_file=source_file,
-            chunk_index=chunk["chunk_index"],
-            agent=agent,
-        )
-        if added:
-            drawers_added += 1
+    if not chunks:
+        return 0, room
 
-    return drawers_added, room
+    # Batch upsert all chunks for this file
+    ids, docs, metas = [], [], []
+    for chunk in chunks:
+        drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk['chunk_index'])).encode()).hexdigest()[:24]}"
+        metadata = {
+            "wing": wing,
+            "room": room,
+            "source_file": source_file,
+            "chunk_index": chunk["chunk_index"],
+            "added_by": agent,
+            "filed_at": datetime.now().isoformat(),
+        }
+        try:
+            metadata["source_mtime"] = os.path.getmtime(source_file)
+        except OSError:
+            pass
+        ids.append(drawer_id)
+        docs.append(chunk["content"])
+        metas.append(metadata)
+
+    try:
+        collection.upsert(documents=docs, ids=ids, metadatas=metas)
+        return len(ids), room
+    except Exception:
+        raise
 
 
 # =============================================================================
@@ -562,6 +540,15 @@ def scan_project(
             if respect_gitignore and active_matchers and not force_include:
                 if is_gitignored(filepath, active_matchers, is_dir=False):
                     continue
+            # Skip symlinks — prevents following links to /dev/urandom, etc.
+            if filepath.is_symlink():
+                continue
+            # Skip files exceeding size limit
+            try:
+                if filepath.stat().st_size > MAX_FILE_SIZE:
+                    continue
+            except OSError:
+                continue
             files.append(filepath)
     return files
 
@@ -614,8 +601,11 @@ def mine(
 
     if not dry_run:
         collection = get_collection(palace_path)
+        # Pre-fetch all mined files for O(1) skip checks
+        mined_cache = get_mined_files(collection)
     else:
         collection = None
+        mined_cache = None
 
     total_drawers = 0
     files_skipped = 0
@@ -630,12 +620,14 @@ def mine(
             rooms=rooms,
             agent=agent,
             dry_run=dry_run,
+            mined_cache=mined_cache,
         )
         if drawers == 0 and not dry_run:
             files_skipped += 1
         else:
             total_drawers += drawers
-            room_counts[room] += 1
+            if room:
+                room_counts[room] += 1
             if not dry_run:
                 print(f"  ✓ [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
 
@@ -659,7 +651,9 @@ def mine(
 def status(palace_path: str):
     """Show what's been filed in the palace."""
     try:
-        client = chromadb.PersistentClient(path=palace_path)
+        from .palace import get_client
+
+        client = get_client(palace_path)
         col = client.get_collection("mempalace_drawers")
     except Exception:
         print(f"\n  No palace found at {palace_path}")
