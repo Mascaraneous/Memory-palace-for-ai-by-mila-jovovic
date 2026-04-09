@@ -478,8 +478,13 @@ def add_drawers_batch(
         ids.append(drawer_id)
         documents.append(chunk["content"])
         metadatas.append(metadata)
-    collection.upsert(documents=documents, ids=ids, metadatas=metadatas)
-    return len(ids)
+    try:
+        collection.add(documents=documents, ids=ids, metadatas=metadatas)
+        return len(ids)
+    except Exception as e:
+        if "already exists" in str(e).lower() or "duplicate" in str(e).lower():
+            return 0
+        raise
 
 # =============================================================================
 # PROCESS ONE FILE
@@ -517,7 +522,6 @@ def process_file(
     if dry_run:
         print(f"    [DRY RUN] {filepath.name} → room:{room} ({len(chunks)} drawers)")
         return len(chunks)
-
     return add_drawers_batch(
         collection=collection,
         wing=wing,
@@ -643,28 +647,61 @@ def mine(
     files_skipped = 0
     room_counts = defaultdict(int)
 
-    def _process(args):
+    def _read_and_chunk(args):
+        """I/O-bound: read file, chunk, detect room. No ChromaDB writes."""
         i, filepath = args
-        return i, filepath, process_file(
-            filepath=filepath,
-            project_path=project_path,
-            collection=collection,
-            wing=wing,
-            rooms=rooms,
-            agent=agent,
-            dry_run=dry_run,
-        )
+        source_file = str(filepath)
+        if not dry_run and file_already_mined(collection, source_file):
+            return i, filepath, None, None  # already mined
+        try:
+            content = filepath.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return i, filepath, None, None
+        if len(content) < MIN_CHUNK_SIZE:
+            return i, filepath, None, None
+        room = detect_room(filepath, content, rooms, project_path)
+        chunks = chunk_text(content, source_file)
+        if dry_run:
+            print(f"    [DRY RUN] {filepath.name} → room:{room} ({len(chunks)} drawers)")
+            return i, filepath, room, chunks
+        return i, filepath, room, chunks
 
     workers = 1 if dry_run else min(4, os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(_process, (i, fp)): i for i, fp in enumerate(files, 1)}
-        for future in as_completed(futures):
-            i, filepath, drawers = future.result()
-            if drawers == 0 and not dry_run:
+        futures = [executor.submit(_read_and_chunk, (i, fp)) for i, fp in enumerate(files, 1)]
+        for future in futures:
+            try:
+                i, filepath, room, chunks = future.result()
+            except Exception as e:
+                print(f"  ✗ Error reading file: {e}")
+                files_skipped += 1
+                continue
+
+            if chunks is None:
+                files_skipped += 1
+                continue
+
+            if not dry_run:
+                try:
+                    drawers = add_drawers_batch(
+                        collection=collection,
+                        wing=wing,
+                        room=room,
+                        chunks=chunks,
+                        source_file=str(filepath),
+                        agent=agent,
+                    )
+                except Exception as e:
+                    print(f"  ✗ Error writing {filepath.name}: {e}")
+                    files_skipped += 1
+                    continue
+            else:
+                drawers = len(chunks)
+
+            if drawers == 0:
                 files_skipped += 1
             else:
                 total_drawers += drawers
-                room = detect_room(filepath, "", rooms, project_path)
                 room_counts[room] += 1
                 if not dry_run:
                     print(f"  ✔ [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
