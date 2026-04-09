@@ -103,8 +103,10 @@ def collection(palace_path):
     client = chromadb.PersistentClient(path=palace_path)
     col = client.get_or_create_collection("mempalace_drawers")
     yield col
-    client.delete_collection("mempalace_drawers")
-    del client
+    try:
+        client.delete_collection("mempalace_drawers")
+    finally:
+        client.close()  # release file handles before tmp_dir cleanup (required on Windows)
 
 
 @pytest.fixture
