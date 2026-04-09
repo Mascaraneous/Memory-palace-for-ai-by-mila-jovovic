@@ -13,8 +13,8 @@ import time
 import chromadb
 import pytest
 
-from tests.benchmarks.data_generator import PalaceDataGenerator
-from tests.benchmarks.report import record_metric
+from .data_generator import PalaceDataGenerator
+from .report import record_metric
 
 
 def _get_rss_mb():
