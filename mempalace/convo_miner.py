@@ -220,9 +220,12 @@ def get_collection(palace_path: str):
         return client.create_collection("mempalace_drawers")
 
 
-def file_already_mined(collection, source_file: str) -> bool:
+def file_already_mined(collection, source_file: str, wing: str = "") -> bool:
     try:
-        results = collection.get(where={"source_file": source_file}, limit=1)
+        where_filter: dict = {"source_file": source_file}
+        if wing:
+            where_filter["wing"] = wing
+        results = collection.get(where=where_filter, limit=1)
         return len(results.get("ids", [])) > 0
     except Exception:
         return False
@@ -298,7 +301,7 @@ def mine_convos(
         source_file = str(filepath)
 
         # Skip if already filed
-        if not dry_run and file_already_mined(collection, source_file):
+        if not dry_run and file_already_mined(collection, source_file, wing=wing):
             files_skipped += 1
             continue
 

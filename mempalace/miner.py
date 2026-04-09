@@ -20,6 +20,7 @@ import chromadb
 READABLE_EXTENSIONS = {
     ".txt",
     ".md",
+    ".rst",
     ".py",
     ".js",
     ".ts",
@@ -38,6 +39,9 @@ READABLE_EXTENSIONS = {
     ".csv",
     ".sql",
     ".toml",
+    ".al",  # Microsoft Dynamics 365 / AL Language
+    ".xlf",  # XLIFF localisation files
+    ".ps1",  # PowerShell scripts
 }
 
 SKIP_DIRS = {
@@ -402,15 +406,22 @@ def get_collection(palace_path: str):
         return client.create_collection("mempalace_drawers")
 
 
-def file_already_mined(collection, source_file: str) -> bool:
-    """Fast check: has this file been filed before and is unchanged?
+def file_already_mined(collection, source_file: str, wing: str = "") -> bool:
+    """Fast check: has this file been filed before in this wing and is unchanged?
 
     Compares the stored mtime in drawer metadata against the file's current
     mtime.  Returns False (needs re-mining) when the file has been modified
     since it was last mined, or when no mtime was stored.
+
+    Wing-scoped: the same file can be mined into different wings independently
+    (e.g. two branches of the same repo mapped to different wings).  Pass an
+    empty string to query across all wings (legacy behaviour).
     """
     try:
-        results = collection.get(where={"source_file": source_file}, limit=1)
+        where_filter: dict = {"source_file": source_file}
+        if wing:
+            where_filter["wing"] = wing
+        results = collection.get(where=where_filter, limit=1)
         if not results.get("ids"):
             return False
         stored_meta = results["metadatas"][0] if results.get("metadatas") else {}
@@ -470,7 +481,7 @@ def process_file(
 
     # Skip if already filed
     source_file = str(filepath)
-    if not dry_run and file_already_mined(collection, source_file):
+    if not dry_run and file_already_mined(collection, source_file, wing=wing):
         return 0, None
 
     try:
