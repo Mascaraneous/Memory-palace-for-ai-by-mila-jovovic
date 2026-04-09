@@ -29,9 +29,8 @@ from .config import MempalaceConfig
 from .version import __version__
 from .searcher import search_memories
 from .palace_graph import traverse, find_tunnels, graph_stats
-import chromadb
-
 from .knowledge_graph import KnowledgeGraph
+from . import palace_db
 
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
 logger = logging.getLogger("mempalace_mcp")
@@ -60,21 +59,15 @@ else:
     _kg = KnowledgeGraph()
 
 
-_client_cache = None
-_collection_cache = None
-
-
 def _get_collection(create=False):
-    """Return the ChromaDB collection, caching the client between calls."""
-    global _client_cache, _collection_cache
+    """Return the ChromaDB collection."""
     try:
-        if _client_cache is None:
-            _client_cache = chromadb.PersistentClient(path=_config.palace_path)
         if create:
-            _collection_cache = _client_cache.get_or_create_collection(_config.collection_name)
-        elif _collection_cache is None:
-            _collection_cache = _client_cache.get_collection(_config.collection_name)
-        return _collection_cache
+            return palace_db.get_collection(
+                palace_path=_config.palace_path, name=_config.collection_name
+            )
+        client = palace_db.get_client(palace_path=_config.palace_path)
+        return client.get_collection(_config.collection_name)
     except Exception:
         return None
 
@@ -284,7 +277,7 @@ def tool_add_drawer(
     if not col:
         return _no_palace()
 
-    drawer_id = f"drawer_{wing}_{room}_{hashlib.md5(content.encode()).hexdigest()[:16]}"
+    drawer_id = f"drawer_{wing}_{room}_{hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()[:16]}"
 
     # Idempotency: if the deterministic ID already exists, return success as a no-op.
     try:
@@ -580,7 +573,7 @@ TOOLS = {
         "handler": tool_kg_stats,
     },
     "mempalace_traverse": {
-        "description": "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it).",
+        "description": "Walk the palace graph from a room. Shows connected ideas across wings — the tunnels. Like following a thread through the palace: start at 'chromadb-setup' in wing_code, discover it connects to wing_myproject (planning) and wing_user (feelings about it). Note: reads from local palace only — remote data is not included if remote mode is configured.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -598,7 +591,7 @@ TOOLS = {
         "handler": tool_traverse_graph,
     },
     "mempalace_find_tunnels": {
-        "description": "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team?",
+        "description": "Find rooms that bridge two wings — the hallways connecting different domains. E.g. what topics connect wing_code to wing_team? Note: reads from local palace only — remote data is not included if remote mode is configured.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -609,7 +602,7 @@ TOOLS = {
         "handler": tool_find_tunnels,
     },
     "mempalace_graph_stats": {
-        "description": "Palace graph overview: total rooms, tunnel connections, edges between wings.",
+        "description": "Palace graph overview: total rooms, tunnel connections, edges between wings. Note: reads from local palace only — remote data is not included if remote mode is configured.",
         "input_schema": {"type": "object", "properties": {}},
         "handler": tool_graph_stats,
     },

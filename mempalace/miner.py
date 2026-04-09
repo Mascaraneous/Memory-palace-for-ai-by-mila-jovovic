@@ -15,7 +15,7 @@ from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
 
-import chromadb
+from . import palace_db
 
 READABLE_EXTENSIONS = {
     ".txt",
@@ -394,12 +394,7 @@ def chunk_text(content: str, source_file: str) -> list:
 
 
 def get_collection(palace_path: str):
-    os.makedirs(palace_path, exist_ok=True)
-    client = chromadb.PersistentClient(path=palace_path)
-    try:
-        return client.get_collection("mempalace_drawers")
-    except Exception:
-        return client.create_collection("mempalace_drawers")
+    return palace_db.get_collection(palace_path=palace_path)
 
 
 def file_already_mined(collection, source_file: str) -> bool:
@@ -659,8 +654,8 @@ def mine(
 def status(palace_path: str):
     """Show what's been filed in the palace."""
     try:
-        client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        client = palace_db.get_client(palace_path=palace_path)
+        col = client.get_collection(palace_db.DEFAULT_COLLECTION)
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
